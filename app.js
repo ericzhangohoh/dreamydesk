@@ -1,6 +1,6 @@
 import { World, Sprites } from './world.js';
 import { Renderer } from './renderer.js';
-import { findFurniture, buildLayers, nightSky, usual, saveShot, loadShot, deleteShots, decode, loadImage } from './desktop.js';
+import { findFurniture, buildLayers, nightSky, usual, saveShot, loadShot, deleteShots, decode, loadImage, DETECTOR } from './desktop.js';
 
 const $ = id => document.getElementById(id), canvas = $('scene');
 const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches;
@@ -137,6 +137,16 @@ function paint() {
   }));
   $('count').textContent = `找到 ${draft.boxes.length} 个图标${draft.dock ? '和 Dock' : ''}。`;
 }
+/// The grid cell under a screen point, or null when the page's grid is unknown or the point is between cells.
+function cellAt(x, y) {
+  const { grid } = shots[side()], { k, ox, oy } = fit();
+  if (!grid) return null;
+  const px = (x - ox) / k, py = (y - oy) / k, near = (list, v) => list.reduce((b, c, i) => Math.abs(c - v) < Math.abs(list[b] - v) ? i : b, 0);
+  const i = near(grid.xs, px), j = near(grid.ys, py), reach = grid.a * 0.62;
+  return Math.abs(grid.xs[i] - px) < reach && Math.abs(grid.ys[j] - py) < reach ? { i, j } : null;
+}
+const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+function put(b) { draft.boxes = [...draft.boxes.filter(o => !overlaps(o, b)), b]; }
 $('adjust').onclick = edit;
 $('editor').addEventListener('pointerdown', e => {
   if (e.target.closest('#bar') || drag) return;
@@ -157,12 +167,18 @@ $('editor').addEventListener('pointerup', e => {
   const { rect: r, hit, mark } = drag, { k, ox, oy } = fit();
   drag = null;
   if (mark.isConnected) {
-    if (r.w > 24 && r.h > 24) {
-      const b = { x: (r.x - ox) / k, y: (r.y - oy) / k, w: r.w / k, h: r.h / k };
-      // A long box along the bottom edge is the Dock.
-      if (r.w > r.h * 2.5 && r.y + r.h > H - 45) draft.dock = b; else draft.boxes.push(b);
-    }
+    const { grid } = shots[side()], b = { x: (r.x - ox) / k, y: (r.y - oy) / k, w: r.w / k, h: r.h / k };
+    const from = cellAt(r.x, r.y), to = cellAt(r.x + r.w, r.y + r.h);
+    if (r.w > r.h * 2.5 && r.h > 24 && r.y + r.h > H - 45) draft.dock = b;  // a long box along the bottom edge is the Dock
+    else if (from && to && (from.i !== to.i || from.j !== to.j)) {        // from one cell to another: a widget covering both
+      const h = grid.a / 2, x = grid.xs[from.i] - h, y = grid.ys[from.j] - h;
+      put({ x, y, w: grid.xs[to.i] + h - x, h: grid.ys[to.j] + h - y });
+    } else if (r.w > 24 && r.h > 24) put(b);
   } else if (hit) { if (hit === draft.dock) draft.dock = null; else draft.boxes = draft.boxes.filter(b => b !== hit); }
+  else {
+    const c = cellAt(e.clientX, e.clientY), { grid } = shots[side()];
+    if (c) put({ x: grid.xs[c.i] - grid.s / 2, y: grid.ys[c.j] - grid.s / 2, w: grid.s, h: grid.s });
+  }
   paint();
 });
 $('editor').addEventListener('pointercancel', () => { drag = null; paint(); });
@@ -191,7 +207,11 @@ try {
   for (const which of ['wide', 'tall']) {
     try {
       const s = await loadShot(which);
-      if (s) shots[which] = { ...s, image: await decode(new Blob([s.bytes], { type: s.type })) };
+      if (!s) continue;
+      shots[which] = { ...s, image: await decode(new Blob([s.bytes], { type: s.type })) };
+      if (s.detector === DETECTOR) continue;
+      Object.assign(shots[which], findFurniture(shots[which].image));     // saved before finding icons got better
+      saveShot(which, shots[which]).catch(() => {});
     } catch (error) { console.error(error); }
   }
   rebuild();

@@ -1,144 +1,20 @@
-// The player's own Home Screen: finds the apps and the Dock in a screenshot, and cuts them out so the scene can run behind them.
+// The player's own Home Screen: takes a screenshot and cuts its apps and Dock out so the scene can run behind them.
 // Boxes are {x, y, w, h} in screenshot pixels, measured from the top left. Nothing here leaves the device.
 
-const { min, max, round, floor, abs } = Math;
-const SHORT = 820;                         // screenshots are examined at this size, about one pixel per screen point
+import { detect, SHORT } from './detect.js';
+const { min, max, round, floor } = Math;
 
-// MARK: Finding icons
-
-/// Edge strength with prefix sums, so the average along any straight line costs two lookups.
-function edges(px, w, h) {
-  const across = new Float32Array((w + 1) * h), down = new Float32Array(w * (h + 1));   // horizontal edges summed along x, vertical ones along y
-  const diff = (a, b) => min(1, max(abs(px[a] - px[b]), abs(px[a + 1] - px[b + 1]), abs(px[a + 2] - px[b + 2])) / 36);
-  const H = new Float32Array(w * h), V = new Float32Array(w * h);
-  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-    const o = (y * w + x) * 4;
-    H[y * w + x] = diff(o - w * 4, o + w * 4); V[y * w + x] = diff(o - 4, o + 4);
-  }
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) across[y * (w + 1) + x + 1] = across[y * (w + 1) + x] + H[y * w + x];
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) down[(y + 1) * w + x] = down[y * w + x] + V[y * w + x];
-  return {
-    w, h,
-    flat: (x0, x1, y) => (across[y * (w + 1) + x1] - across[y * (w + 1) + x0]) / (x1 - x0),
-    upright: (x, y0, y1) => (down[y1 * w + x] - down[y0 * w + x]) / (y1 - y0),
-  };
-}
-
-/// How much a box looks like a rounded tile: edges along the straight part of each side, forgiving one weak side.
-function score(e, x, y, bw, bh, floorScore = 0) {
-  if (x < 1 || y < 1 || x + bw >= e.w - 1 || y + bh >= e.h - 1) return 0;
-  const cx = floor(bw * 0.27), cy = floor(bh * 0.27);
-  const top = e.flat(x + cx, x + bw - cx, y), bottom = e.flat(x + cx, x + bw - cx, y + bh);
-  if (top + bottom < floorScore) return 0;
-  const left = e.upright(x, y + cy, y + bh - cy), right = e.upright(x + bw, y + cy, y + bh - cy);
-  const low = min(top, bottom, left, right);
-  return (top + bottom + left + right - low) / 3 * 0.65 + low * 0.35;
-}
-
-/// Non-overlapping square tiles of one size between two heights, best first.
-function tiles(e, s, y0, y1, bar) {
-  const found = [];
-  for (let y = max(1, y0); y + s < min(e.h - 1, y1); y++) for (let x = 1; x + s < e.w - 1; x++) {
-    const v = score(e, x, y, s, s, 0.7);
-    if (v > bar) found.push({ x, y, w: s, h: s, v });
-  }
-  found.sort((a, b) => b.v - a.v);
-  const kept = [];
-  for (const f of found) if (kept.every(k => abs(k.x - f.x) > s * 0.9 || abs(k.y - f.y) > s * 0.9)) kept.push(f);
-  return kept;
-}
-
-const groups = (values, slack) => {
-  const out = [];
-  for (const v of [...values].sort((a, b) => a - b)) {
-    const g = out[out.length - 1];
-    if (g && v - g[g.length - 1] <= slack) g.push(v); else out.push([v]);
-  }
-  return out.map(g => ({ at: g[g.length >> 1], n: g.length }));
-};
-
-/// Keeps tiles that line up with others, since icons sit on a grid and stray matches do not.
-function aligned(list) {
-  const lines = (k, i) => list.filter((o, j) => j !== i && abs(o[k] - list[i][k]) <= 3).length;
-  return list.filter((t, i) => lines('y', i) + lines('x', i) >= (list.length >= 4 ? 2 : 1));
-}
-
-function bestSize(e, y0, y1, bar) {
-  let best = { total: 0, list: [], s: 0 };
-  for (let s = 48; s <= 118; s += 2) {
-    const list = aligned(tiles(e, s, y0, y1, bar)), total = list.reduce((t, k) => t + k.v - bar * 0.8, 0);
-    if (total > best.total) best = { total, list, s };
-  }
-  for (const s of [best.s - 1, best.s + 1]) if (best.s) {
-    const list = aligned(tiles(e, s, y0, y1, bar)), total = list.reduce((t, k) => t + k.v - bar * 0.8, 0);
-    if (total > best.total) best = { total, list, s };
-  }
-  return best;
-}
+/// Goes up when finding icons improves, so screenshots saved earlier are looked at again.
+export const DETECTOR = 2;
 
 export function findFurniture(image) {
   const k = SHORT / min(image.width, image.height), w = round(image.width * k), h = round(image.height * k);
   const c = Object.assign(document.createElement('canvas'), { width: w, height: h }), g = c.getContext('2d', { willReadFrequently: true });
   g.imageSmoothingQuality = 'high'; g.drawImage(image, 0, 0, w, h);
-  const e = edges(g.getImageData(0, 0, w, h).data, w, h);
-
-  // The Dock's icons sit just above the bottom edge; everything else is the grid.
-  const dockTop = h - 150, bar = 0.5;
-  const low = bestSize(e, dockTop, h, bar);
-  const row = groups(low.list.map(t => t.y), 3).sort((a, b) => b.n - a.n)[0];
-  const dockIcons = row && row.n >= 2 ? low.list.filter(t => abs(t.y - row.at) <= 3) : [];
-  let dock = null;
-  if (dockIcons.length) {
-    const s = low.s, y = row.at, x0 = min(...dockIcons.map(t => t.x)), x1 = max(...dockIcons.map(t => t.x)) + s;
-    // The Dock's own outline is the strongest long edge just outside its icons.
-    const seek = (from, to, f, fallback) => {
-      let best = fallback, v = 0.22;
-      for (let i = round(from); i <= to; i++) { const t = f(i); if (t > v) { v = t; best = i; } }
-      return best;
-    };
-    const mid = [floor(x0 + s * 0.2), floor(x1 - s * 0.2)], side = [floor(y + s * 0.2), floor(y + s * 0.8)];
-    const top = seek(y - s * 0.5, y - 4, i => e.flat(mid[0], mid[1], i), y - s * 0.2);
-    const bottom = seek(y + s + 4, min(h - 2, y + s * 1.5), i => e.flat(mid[0], mid[1], i), min(h, y + s * 1.2));
-    const left = seek(max(1, x0 - s * 0.5), x0 - 4, i => e.upright(i, side[0], side[1]), x0 - s * 0.2);
-    const right = seek(x1 + 4, min(w - 2, x1 + s * 0.5), i => e.upright(i, side[0], side[1]), x1 + s * 0.2);
-    dock = { x: left, y: top, w: right - left, h: bottom - top };
-  }
-
-  const gridEnd = dock ? floor(dock.y) : h - 20;
-  const main = bestSize(e, 24, gridEnd, bar), s = main.s;
-  let boxes = main.list;
-  if (boxes.length >= 4) {
-    const cols = groups(boxes.map(t => t.x), 3).map(t => t.at), rows = groups(boxes.map(t => t.y), 3).map(t => t.at);
-    const step = list => { const d = list.slice(1).map((v, i) => v - list[i]).filter(v => v > s * 1.1); return d.length ? min(...d) : 0; };
-    const px = step(cols), py = step(rows), hits = (a, b) => a.x < b.x + b.w - 6 && b.x < a.x + a.w - 6 && a.y < b.y + b.h - 6 && b.y < a.y + a.h - 6;
-    const near = (x, y, bw, bh, bar) => {
-      let best = null;
-      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
-        const v = score(e, x + dx, y + dy, bw, bh);
-        if (v > bar && v > (best?.v ?? 0)) best = { x: x + dx, y: y + dy, w: bw, h: bh, v };
-      }
-      return best;
-    };
-    // Faint icons in line with clear ones.
-    for (const y of rows) for (const x of cols) {
-      const spot = { x, y, w: s, h: s };
-      if (boxes.some(b => hits(b, spot))) continue;
-      const f = near(x, y, s, s, 0.33);
-      if (f) boxes.push(f);
-    }
-    // Widgets cover several cells.
-    if (px && py) for (const [nx, ny] of [[4, 4], [4, 2], [2, 4], [2, 2]]) for (const x of cols) for (const y of rows) {
-      const bw = round((nx - 1) * px + s), bh = round((ny - 1) * py + s);
-      let f = null;
-      for (let grow = -round(s * 0.2); grow <= s * 0.35; grow += 2) for (let taller = -round(s * 0.2); taller <= s * 0.35; taller += 2) {
-        const W = bw + grow, H = bh + taller, t = score(e, x - round(grow / 2), y, W, H, 0.7);
-        if (t > (f?.v ?? 0.55)) f = { x: x - round(grow / 2), y, w: W, h: H, v: t };
-      }
-      if (f && !boxes.some(b => hits(b, f) && b.v > f.v && b.w > s)) boxes = [...boxes.filter(b => !hits(b, f)), f];
-    }
-  }
+  const { boxes, dock, grid } = detect(g.getImageData(0, 0, w, h).data, w, h);
   const back = b => ({ x: b.x / k, y: b.y / k, w: b.w / k, h: b.h / k });
-  return { boxes: boxes.map(back), dock: dock && back(dock) };
+  return { boxes: boxes.map(back), dock: dock && back(dock), detector: DETECTOR,
+    grid: grid && { xs: grid.xs.map(v => v / k), ys: grid.ys.map(v => v / k), s: grid.s / k, a: grid.a / k } };
 }
 
 // MARK: Layers
@@ -165,9 +41,9 @@ export function buildLayers(shot, W, H, ratio) {
 
   const place = b => ({ x: ox + b.x * k, y: oy + b.y * k, w: b.w * k, h: b.h * k });
   const size = usual(boxes) * k;
-  const cut = (b, r) => { f.save(); rounded(f, b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1, r); f.clip(); f.drawImage(image, ox, oy, image.width * k, image.height * k); f.restore(); };
+  const cut = (b, r) => { f.save(); rounded(f, b.x + 1, b.y + 1, b.w - 2, b.h - 2, r); f.clip(); f.drawImage(image, ox, oy, image.width * k, image.height * k); f.restore(); };
   const spots = boxes.map(b => { const p = place(b); p.r = min(p.w, p.h) > size * 1.4 ? size * 0.3 : min(p.w, p.h) * 0.225; return p; });
-  for (const b of spots) { label(f, image, b, { ox, oy, k }, ratio); cut(b, b.r); }
+  for (const b of spots) { if (max(b.w, b.h) < size * 1.4) label(f, image, b, { ox, oy, k }, ratio); cut(b, b.r); }   // widgets go without a name
   let d = null;
   if (dock) { d = place(dock); d.r = d.h * 0.3; cut(d, d.r); }
   const flip = b => ({ x: b.x, y: H - b.y - b.h, w: b.w, h: b.h, r: b.r });
@@ -183,9 +59,11 @@ function label(f, image, b, { ox, oy, k }, ratio) {
   for (let i = 0; i < px.length; i += 16) light.push(min(px[i], px[i + 1], px[i + 2]));
   light.sort((a, b) => a - b);
   const wall = light[light.length >> 1];
-  if (wall > 205) return;                                                 // too pale to tell the letters from the wallpaper
+  // Letters are close to pure white; anything duller is wallpaper and must not come along.
+  const from = max(wall + 40, 175);
+  if (from > 225) return;                                                 // too pale to tell the letters from the wallpaper
   for (let i = 0; i < px.length; i += 4) {
-    const v = max(0, (min(px[i], px[i + 1], px[i + 2]) - wall - 25) / (225 - wall));
+    const v = max(0, (min(px[i], px[i + 1], px[i + 2]) - from) / (245 - from));
     px[i] = px[i + 1] = px[i + 2] = 255; px[i + 3] = min(255, v * 255);
   }
   g.putImageData(d, 0, 0);
@@ -236,7 +114,7 @@ const request = async (mode, f) => {
   } finally { db.close(); }
 };
 /// `side` is 'wide' or 'tall'. The picture is kept as raw bytes because some Safari versions fail to store Blobs.
-export const saveShot = (side, { bytes, type, boxes, dock }) => request('readwrite', s => s.put({ bytes, type, boxes, dock }, side));
+export const saveShot = (side, { bytes, type, boxes, dock, grid, detector }) => request('readwrite', s => s.put({ bytes, type, boxes, dock, grid, detector }, side));
 export const loadShot = side => request('readonly', s => s.get(side));
 export const deleteShots = () => request('readwrite', s => s.clear());
 

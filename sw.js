@@ -1,7 +1,7 @@
 // Lets the page open without a network. Fresh files win whenever they can be fetched.
-const CACHE = 'dreamydesk-1', FILES = ['./', 'index.html', 'app.js', 'world.js', 'renderer.js', 'desktop.js', 'atlas.png', 'icon.png', 'manifest.webmanifest'];
+const CACHE = 'dreamydesk-2', FILES = ['./', 'index.html', 'app.js', 'world.js', 'renderer.js', 'desktop.js', 'detect.js', 'atlas.png', 'icon.png', 'manifest.webmanifest'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
-self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', e => e.waitUntil(caches.keys().then(names => Promise.all(names.filter(n => n !== CACHE).map(n => caches.delete(n)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
   e.respondWith(fetch(e.request).then(r => {
