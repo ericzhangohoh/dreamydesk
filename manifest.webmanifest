@@ -1,0 +1,2 @@
+{ "name": "飘飘桌面", "short_name": "飘飘桌面", "start_url": "./", "scope": "./", "display": "fullscreen", "background_color": "#141a44", "theme_color": "#141a44",
+  "icons": [{ "src": "icon.png", "sizes": "540x540", "type": "image/png" }] }
